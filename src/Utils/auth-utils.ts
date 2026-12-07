@@ -29,6 +29,27 @@ interface TransactionContext {
 }
 
 /**
+ * One entry of the transaction stack. `owner` identifies the key store the context belongs to,
+ * `parent` is the frame that was active when this transaction started (a transaction of another store).
+ */
+interface TransactionFrame {
+	owner: object
+	ctx: TransactionContext
+	parent: TransactionFrame | undefined
+}
+
+/**
+ * A single AsyncLocalStorage for the whole process, shared by every key store.
+ *
+ * Node keeps every AsyncLocalStorage that has ever called run() in a global list and walks that list
+ * on the creation of every promise and timer, until disable() is called. A storage per
+ * addTransactionCapability() call means a storage per socket: each reconnect added one more and none
+ * were ever disabled, so a long-lived process paid for all the sockets it had ever opened on every
+ * async operation. Stores stay isolated through the `owner` of each frame instead.
+ */
+const txStorage = new AsyncLocalStorage<TransactionFrame>()
+
+/**
  * Adds caching capability to a SignalKeyStore
  * @param store the store to add caching to
  * @param logger to log trace events
@@ -118,7 +139,22 @@ export const addTransactionCapability = (
 	logger: ILogger,
 	{ maxCommitRetries, delayBetweenTriesMs }: TransactionCapabilityOptions
 ): SignalKeyStoreWithTransaction => {
-	const txStorage = new AsyncLocalStorage<TransactionContext>()
+	// Identity of this key store inside the shared txStorage
+	const owner = {}
+
+	/**
+	 * Transaction context of this store, if the current async flow is inside its transaction.
+	 * A transaction of another store may be nested in between, hence the walk up the frames.
+	 */
+	const getTxContext = (): TransactionContext | undefined => {
+		for (let frame = txStorage.getStore(); frame; frame = frame.parent) {
+			if (frame.owner === owner) {
+				return frame.ctx
+			}
+		}
+
+		return undefined
+	}
 
 	// Queues for concurrency control (keyed by signal data type - bounded set)
 	const keyQueues = new Map<string, PQueue>()
@@ -182,7 +218,7 @@ export const addTransactionCapability = (
 	 * Check if currently in a transaction
 	 */
 	function isInTransaction(): boolean {
-		return !!txStorage.getStore()
+		return !!getTxContext()
 	}
 
 	/**
@@ -216,7 +252,7 @@ export const addTransactionCapability = (
 
 	return {
 		get: async (type, ids) => {
-			const ctx = txStorage.getStore()
+			const ctx = getTxContext()
 
 			if (!ctx) {
 				// No transaction - direct read without exclusive lock for concurrency
@@ -251,7 +287,7 @@ export const addTransactionCapability = (
 		},
 
 		set: async data => {
-			const ctx = txStorage.getStore()
+			const ctx = getTxContext()
 
 			if (!ctx) {
 				// No transaction - direct write with queue protection
@@ -301,7 +337,7 @@ export const addTransactionCapability = (
 		isInTransaction,
 
 		transaction: async (work, key) => {
-			const existing = txStorage.getStore()
+			const existing = getTxContext()
 
 			// Nested transaction - reuse existing context
 			if (existing) {
@@ -324,7 +360,7 @@ export const addTransactionCapability = (
 					logger.trace('entering transaction')
 
 					try {
-						const result = await txStorage.run(ctx, work)
+						const result = await txStorage.run({ owner, ctx, parent: txStorage.getStore() }, work)
 
 						// Commit mutations
 						await commitWithRetry(ctx.mutations)
